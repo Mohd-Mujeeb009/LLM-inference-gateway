@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import math
 import random
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from enum import Enum
-from typing import Protocol, TypedDict
+from typing import Literal, Protocol, TypedDict
 
 from app.schemas import ChatRequest
 
@@ -43,7 +45,10 @@ class MockProvider:
         if random.random() < self.failure_rate:
             raise ProviderError(f"{self.name} temporarily unavailable")
         prompt = request.messages[-1].content
-        return f"[{self.name}] {prompt}"
+        answer = f"[{self.name}] {prompt}"
+        if request.max_tokens is not None:
+            return " ".join(answer.split()[: request.max_tokens])
+        return answer
 
 
 class CircuitState(str, Enum):
@@ -52,58 +57,90 @@ class CircuitState(str, Enum):
     HALF_OPEN = "half_open"
 
 
+@dataclass(frozen=True)
+class Permit:
+    generation: int
+    probe: bool
+
+
 class CircuitBreaker:
+    """All transitions are synchronous on a single asyncio event loop."""
+
     def __init__(self, threshold: int = 3, recovery_seconds: float = 10) -> None:
         self.threshold = threshold
         self.recovery_seconds = recovery_seconds
         self.failures = 0
         self.opened_at = 0.0
         self.state = CircuitState.CLOSED
-        self._trial_active = False
+        self._generation = 0
 
-    def allow(self) -> bool:
-        if (
-            self.state is CircuitState.OPEN
-            and time.monotonic() - self.opened_at >= self.recovery_seconds
-        ):
+    def acquire(self) -> Permit | None:
+        if self.state is CircuitState.OPEN:
+            if time.monotonic() - self.opened_at < self.recovery_seconds:
+                return None
             self.state = CircuitState.HALF_OPEN
+            return Permit(self._generation, True)
         if self.state is CircuitState.HALF_OPEN:
-            if self._trial_active:
-                return False
-            self._trial_active = True
-        return self.state is not CircuitState.OPEN
+            return None
+        return Permit(self._generation, False)
 
-    def success(self) -> None:
-        self.state, self.failures, self._trial_active = CircuitState.CLOSED, 0, False
+    def _open(self) -> None:
+        self.state, self.opened_at = CircuitState.OPEN, time.monotonic()
+        self._generation += 1
 
-    def failure(self) -> None:
-        self._trial_active = False
-        self.failures += 1
-        if self.failures >= self.threshold or self.state is CircuitState.HALF_OPEN:
-            self.state, self.opened_at = CircuitState.OPEN, time.monotonic()
+    def finish(self, permit: Permit, outcome: Literal["success", "failure", "cancelled"]) -> None:
+        # Ignore stale completions from requests admitted before a state change.
+        if permit.generation != self._generation:
+            return
+        if outcome == "success":
+            if permit.probe:
+                self._generation += 1
+            self.state, self.failures = CircuitState.CLOSED, 0
+        elif outcome == "failure":
+            self.failures += 1
+            if permit.probe or self.failures >= self.threshold:
+                self._open()
+        elif permit.probe:
+            self._open()
 
 
 class Router:
-    def __init__(self, providers: list[Provider]) -> None:
+    def __init__(
+        self,
+        providers: list[Provider],
+        timeout_seconds: float = 10.0,
+        max_inflight: int = 32,
+    ) -> None:
         self.providers = providers
+        self.timeout_seconds = timeout_seconds
+        self.max_inflight = max_inflight
         self.breakers = {provider.name: CircuitBreaker() for provider in providers}
+        self.inflight = {provider.name: 0 for provider in providers}
 
     async def complete(self, request: ChatRequest) -> tuple[str, str, bool]:
         last_error: Exception | None = None
         for index, provider in enumerate(self.providers):
-            breaker = self.breakers[provider.name]
-            if not breaker.allow():
+            # No unbounded waiting queue; a saturated provider is skipped.
+            if self.inflight[provider.name] >= self.max_inflight:
                 continue
+            breaker = self.breakers[provider.name]
+            permit = breaker.acquire()
+            if permit is None:
+                continue
+            self.inflight[provider.name] += 1
+            outcome: Literal["success", "failure", "cancelled"] = "cancelled"
             try:
-                answer = await provider.complete(request)
-                breaker.success()
+                async with asyncio.timeout(self.timeout_seconds):
+                    answer = await provider.complete(request)
+                outcome = "success"
                 return answer, provider.name, index > 0
             except (ProviderError, TimeoutError) as error:
                 last_error = error
-                breaker.failure()
-                if index + 1 < len(self.providers):
-                    await asyncio.sleep(0.01 * (2**index))
-        raise ProviderError("all providers unavailable") from last_error
+                outcome = "failure"
+            finally:
+                self.inflight[provider.name] -= 1
+                breaker.finish(permit, outcome)
+        raise ProviderError("all providers unavailable or busy") from last_error
 
 
 @dataclass
@@ -130,59 +167,76 @@ class TokenBucketLimiter:
             allowed = bucket.tokens >= 1
             if allowed:
                 bucket.tokens -= 1
-            wait = 0 if allowed else max(1, int((1 - bucket.tokens) / self.refill_rate) + 1)
+            wait = 0 if allowed else max(1, math.ceil((1 - bucket.tokens) / self.refill_rate))
             return allowed, int(bucket.tokens), wait
 
 
 class SemanticCache:
-    """Deterministic local cache seam; production swaps this for Redis vector search."""
+    """Bounded exact-match TTL/LRU cache (not semantic similarity)."""
 
-    def __init__(self, ttl_seconds: int) -> None:
+    def __init__(self, ttl_seconds: int, max_entries: int = 1024) -> None:
         self.ttl_seconds = ttl_seconds
-        self._entries: dict[str, tuple[float, str]] = {}
+        self.max_entries = max_entries
+        self._entries: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
     @staticmethod
-    def key(request: ChatRequest) -> str:
-        system = "|".join(m.content for m in request.messages if m.role == "system")
-        user = next((m.content for m in reversed(request.messages) if m.role == "user"), "")
-        return hashlib.sha256(
-            f"{request.model}|{system}|{user.strip().lower()}".encode()
-        ).hexdigest()
+    def key(request: ChatRequest, tenant: str = "") -> str:
+        payload = request.model_dump(exclude={"stream"})
+        serialized = json.dumps([tenant, payload], sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(serialized.encode()).hexdigest()
 
-    def get(self, request: ChatRequest) -> str | None:
-        entry = self._entries.get(self.key(request))
-        if not entry or entry[0] <= time.monotonic():
+    def get(self, request: ChatRequest, tenant: str = "") -> str | None:
+        if request.temperature > 0.3:
             return None
+        key = self.key(request, tenant)
+        entry = self._entries.get(key)
+        if not entry:
+            return None
+        if entry[0] <= time.monotonic():
+            self._entries.pop(key)
+            return None
+        self._entries.move_to_end(key)
         return entry[1]
 
-    def put(self, request: ChatRequest, value: str) -> None:
+    def put(self, request: ChatRequest, value: str, tenant: str = "") -> None:
         if request.temperature <= 0.3:
-            self._entries[self.key(request)] = (time.monotonic() + self.ttl_seconds, value)
+            key = self.key(request, tenant)
+            self._entries[key] = (time.monotonic() + self.ttl_seconds, value)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
 
 
 class UsageLedger:
     def __init__(self) -> None:
-        self.events: deque[UsageEvent] = deque(maxlen=10_000)
+        self.events: deque[tuple[str, UsageEvent]] = deque(maxlen=10_000)
 
     def add(
-        self, *, model: str, provider: str, prompt_tokens: int, completion_tokens: int, cached: bool
+        self,
+        *,
+        tenant: str,
+        model: str,
+        provider: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cached: bool,
     ) -> None:
-        self.events.append(
-            {
-                "at": int(time.time()),
-                "model": model,
-                "provider": provider,
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-                "cached": cached,
-            }
-        )
+        event: UsageEvent = {
+            "at": int(time.time()),
+            "model": model,
+            "provider": provider,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "cached": cached,
+        }
+        self.events.append((tenant, event))
 
-    def summary(self) -> dict[str, object]:
+    def summary(self, tenant: str) -> dict[str, object]:
+        events = [event for owner, event in self.events if owner == tenant]
         return {
-            "requests": len(self.events),
-            "tokens": sum(int(e["total_tokens"]) for e in self.events),
-            "cache_hits": sum(bool(e["cached"]) for e in self.events),
-            "events": list(self.events),
+            "requests": len(events),
+            "tokens": sum(e["total_tokens"] for e in events),
+            "cache_hits": sum(e["cached"] for e in events),
+            "events": events,
         }

@@ -11,4 +11,9 @@ jobs:
       - run: ruff check .
       - run: mypy app
       - run: pytest --cov=app --cov-report=term-missing --cov-fail-under=85
+      - run: python benchmarks/http_bench.py --requests 100 --clients 1 8 --output /tmp/gateway-ci.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gateway-http-benchmark
+          path: /tmp/gateway-ci.csv
       - run: docker build .

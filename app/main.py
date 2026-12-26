@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 import uuid
@@ -22,7 +23,7 @@ from app.core import (
 )
 from app.schemas import ChatRequest, ChatResponse, Choice, ChoiceMessage, Usage
 
-REQUESTS = Counter("gateway_requests_total", "Gateway requests", ["model", "provider", "status"])
+REQUESTS = Counter("gateway_requests_total", "Gateway requests", ["provider", "status"])
 LATENCY = Histogram("gateway_request_latency_seconds", "Request latency", ["provider"])
 CACHE_HITS = Counter("gateway_cache_hits_total", "Cache hits")
 CACHE_MISSES = Counter("gateway_cache_misses_total", "Cache misses")
@@ -38,10 +39,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "mock-primary", settings.primary_latency_ms, settings.primary_failure_rate
             ),
             MockProvider("mock-fallback", 10, 0),
-        ]
+        ],
+        timeout_seconds=settings.provider_timeout_seconds,
+        max_inflight=settings.provider_max_inflight,
     )
     app.state.limiter = TokenBucketLimiter(settings.requests_per_minute)
-    app.state.cache = SemanticCache(settings.cache_ttl_seconds)
+    app.state.cache = SemanticCache(settings.cache_ttl_seconds, settings.cache_max_entries)
     app.state.usage = UsageLedger()
     yield
 
@@ -68,7 +71,7 @@ async def authorize(
     key = authorization.removeprefix("Bearer ")
     if key not in settings.valid_api_keys:
         raise HTTPException(401, "invalid API key")
-    return key
+    return hashlib.sha256(key.encode()).hexdigest()
 
 
 def token_count(text: str) -> int:
@@ -97,17 +100,20 @@ async def chat(
 ) -> Response:
     allowed, remaining, retry_after = await request.app.state.limiter.check(key)
     if not allowed:
+        REQUESTS.labels("none", "429").inc()
         return JSONResponse(
             {"error": {"message": "rate limit exceeded", "type": "rate_limit_error"}},
             429,
             headers={"Retry-After": str(retry_after), "X-RateLimit-Remaining": "0"},
         )
     common_headers = {"X-RateLimit-Remaining": str(remaining)}
-    cached = request.app.state.cache.get(body)
+    cached = request.app.state.cache.get(body, key)
     if cached is not None:
         CACHE_HITS.inc()
+        REQUESTS.labels("cache", "200").inc()
         payload = response_payload(body, cached)
         request.app.state.usage.add(
+            tenant=key,
             model=body.model,
             provider="cache",
             prompt_tokens=payload.usage.prompt_tokens,
@@ -125,15 +131,16 @@ async def chat(
     try:
         answer, provider, fallback = await request.app.state.router.complete(body)
     except ProviderError as error:
-        REQUESTS.labels(body.model, "none", "503").inc()
+        REQUESTS.labels("none", "503").inc()
         raise HTTPException(503, str(error)) from error
     LATENCY.labels(provider).observe(time.perf_counter() - started)
-    REQUESTS.labels(body.model, provider, "200").inc()
+    REQUESTS.labels(provider, "200").inc()
     if fallback:
         FALLBACKS.labels("mock-primary", provider).inc()
-    request.app.state.cache.put(body, answer)
+    request.app.state.cache.put(body, answer, key)
     payload = response_payload(body, answer)
     request.app.state.usage.add(
+        tenant=key,
         model=body.model,
         provider=provider,
         prompt_tokens=payload.usage.prompt_tokens,
@@ -149,21 +156,28 @@ async def chat(
 
 
 async def stream_payload(payload: ChatResponse) -> AsyncIterator[str]:
-    for word in payload.choices[0].message.content.split():
-        chunk = {
-            "id": payload.id,
-            "object": "chat.completion.chunk",
-            "created": payload.created,
-            "model": payload.model,
-            "choices": [{"index": 0, "delta": {"content": word + " "}, "finish_reason": None}],
-        }
-        yield f"data: {json.dumps(chunk)}\n\n"
+    content = payload.choices[0].message.content
+    base = {
+        "id": payload.id,
+        "object": "chat.completion.chunk",
+        "created": payload.created,
+        "model": payload.model,
+    }
+
+    def event(delta: dict[str, str], finish: str | None = None) -> str:
+        chunk = base | {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        return f"data: {json.dumps(chunk)}\n\n"
+
+    yield event({"role": "assistant"})
+    for i in range(0, len(content), 16):
+        yield event({"content": content[i : i + 16]})
+    yield event({}, payload.choices[0].finish_reason)
     yield "data: [DONE]\n\n"
 
 
 @app.get("/v1/usage")
-async def usage(request: Request, _: Annotated[str, Depends(authorize)]) -> dict[str, object]:
-    return cast(UsageLedger, request.app.state.usage).summary()
+async def usage(request: Request, key: Annotated[str, Depends(authorize)]) -> dict[str, object]:
+    return cast(UsageLedger, request.app.state.usage).summary(key)
 
 
 @app.get("/healthz")
