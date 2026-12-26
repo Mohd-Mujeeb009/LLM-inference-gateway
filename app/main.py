@@ -8,8 +8,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, cast
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 
 from app.config import Settings, get_settings
@@ -62,15 +63,19 @@ async def request_id(
     return response
 
 
+bearer = HTTPBearer(auto_error=False)
+
+
 async def authorize(
     settings: Annotated[Settings, Depends(get_settings)],
-    authorization: Annotated[str | None, Header()] = None,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> str:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(401, "missing bearer token")
-    key = authorization.removeprefix("Bearer ")
+    headers = {"WWW-Authenticate": "Bearer"}
+    if credentials is None:
+        raise HTTPException(401, "missing bearer token", headers=headers)
+    key = credentials.credentials
     if key not in settings.valid_api_keys:
-        raise HTTPException(401, "invalid API key")
+        raise HTTPException(401, "invalid API key", headers=headers)
     return hashlib.sha256(key.encode()).hexdigest()
 
 

@@ -16,7 +16,8 @@ docker compose up --build
 ```
 
 In another terminal run `python scripts/demo.py`, or open the interactive API
-documentation at http://localhost:8000/docs. Use bearer key `gw_demo_key`. The
+documentation at http://localhost:8000/docs. Click **Authorize** and enter
+`gw_demo_key` before using Try it out. The
 Compose ports bind to loopback only. Run `docker compose down` to stop.
 
 ```bash

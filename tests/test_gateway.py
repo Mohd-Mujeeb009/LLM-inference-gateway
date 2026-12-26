@@ -218,3 +218,13 @@ def test_http_rate_limit_and_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
             assert 'status="429"' in client.get("/metrics").text
     finally:
         get_settings.cache_clear()
+
+
+def test_openapi_bearer_and_invalid_key() -> None:
+    with TestClient(app) as client:
+        schema = client.get("/openapi.json").json()
+        assert schema["components"]["securitySchemes"]["HTTPBearer"]["scheme"] == "bearer"
+        assert {"HTTPBearer": []} in schema["paths"]["/v1/chat/completions"]["post"]["security"]
+        response = client.get("/v1/usage", headers={"Authorization": "Bearer invalid"})
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"] == "Bearer"
