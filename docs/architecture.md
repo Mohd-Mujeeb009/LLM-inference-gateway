@@ -1,4 +1,4 @@
-# Architecture and source walkthrough
+# Architecture and source walkthrough (v1 foundation and v2 extensions)
 
 ## What is the problem?
 
@@ -92,10 +92,65 @@ and quota rejects as requests, and remove user-controlled model labels to
 prevent model-name label cardinality growth. The request counter covers chat
 outcomes after authorization/validation; it does not count every HTTP response.
 
-## Test and deployment model
+## v1 test and deployment model (historical)
 
-The default Compose stack serves the gateway and monitoring on loopback.
-Redis/Postgres remain optional scaffolding. No shared quotas or cache are
-claimed. See README for limits and next steps, including real HTTP-provider
-adapters (with actual usage), upstream token streaming and integration with
-a distributed store.
+The original Compose stack used local stores and mock providers. The v2
+implementation below supersedes that deployment model; in-memory operation
+remains available for Python-only development.
+
+## v2: shared state and actual upstream streaming
+
+The above v1 discussion remains useful for the in-memory path. v2 adds
+`app/stores.py` (State), `app/providers.py` (RemoteProvider, RemoteRouter,
+StreamLease) and `app/dashboard.html` (live requests). Compose now starts
+Redis and PostgreSQL as actual dependencies. A plain Uvicorn run still
+uses in-memory adapters unless URLs are configured.
+
+### Redis: shared request quota and cache
+
+The token bucket is one Lua script using Redis server TIME. It refills and
+consumes atomically; state expires after a minute of inactivity, by which
+time the bucket can be full. All gateway instances configured with the same
+namespace, keys and quota share this bucket. Redis retries are disabled to
+avoid ambiguous duplicate quota consumption. Cache keys hash all request
+fields except stream plus caller identity; a second prefix fingerprints the
+provider configuration. SET EX and ZADD happen in one script; the sorted
+set bounds the number of entries per routing namespace and evicts the
+least-recently accessed key. GET also refreshes LRU ordering. Expiry is TTL,
+not sliding TTL. Redis noeviction avoids silently resetting quotas under
+memory pressure; storage errors fail closed. One Redis primary is assumed.
+
+### PostgreSQL: durable per-key usage
+
+Startup creates the table and tenant/namespace/ID index under a PostgreSQL
+transaction advisory lock so simultaneous startups do not race. Each
+successful response records timestamp, hashed key identity, model, provider,
+prompt and completion counts, cached/estimated flags. The summary uses a
+repeatable-read transaction and indexes to return consistent totals plus a
+bounded latest-100 event list. No prompts or provider secrets are stored in
+the usage table. Cached responses count as logical application usage, not
+provider billing. Automatic schema creation is a demo migration strategy.
+
+### Remote adapters and streaming
+
+The operator sets allowed model aliases and upstream HTTPS URLs/keys.
+A shared AsyncClient makes real requests; credentials never come from the
+caller or appear in response errors. Nonstream responses parse and validate
+the upstream content, finish reason and usage. Streaming parses SSE data
+frames incrementally and returns a lease after the first valid upstream
+event, retaining the provider's capacity slot until completion or
+cancellation. The lease enforces the original deadline, releases the slot
+in finally, and updates the generation-safe breaker. Once headers are
+sent, failure returns a stream error without DONE; no second provider
+is spliced in. A completed stream can populate the exact-match cache.
+Usage is recorded only for completed responses; provider usage is used
+when available, otherwise a word-count estimate.
+
+### Dashboard and evidence
+
+The same-origin dashboard calls /v1/status, /v1/usage and the chat API.
+It never needs provider credentials. It shows observed HTTP/cache status,
+latency and reported breaker state; no fabricated measurements.
+CI uses locally declared Redis/Postgres services, tests shared state and
+two Uvicorn processes, plus mocked HTTPS upstream contracts (no real
+provider call or cost). See README for limitations.

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 
@@ -18,6 +19,8 @@ import httpx
 async def measure(source, scenario, count, clients, port):
     env = os.environ.copy() | {
         "GATEWAY_API_KEYS": "bench-key",
+        "GATEWAY_MODE": "mock",
+        "GATEWAY_NAMESPACE": "bench-" + uuid4().hex,
         "GATEWAY_REQUESTS_PER_MINUTE": "10" if scenario == "quota" else "100000",
         "GATEWAY_PRIMARY_FAILURE_RATE": "1" if scenario == "outage" else "0",
         "GATEWAY_PRIMARY_LATENCY_MS": "20",

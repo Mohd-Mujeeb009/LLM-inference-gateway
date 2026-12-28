@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "llm-inference-gateway"
-version = "1.0.0"
+version = "2.0.0"
 description = "Reliable OpenAI-compatible inference gateway"
 requires-python = ">=3.12"
 dependencies = [
@@ -14,6 +14,8 @@ dependencies = [
   "pydantic-settings>=2.6,<3",
   "prometheus-client>=0.21,<1",
   "structlog>=24.4,<26",
+  "redis>=5,<8",
+  "asyncpg>=0.30,<1",
 ]
 
 [project.optional-dependencies]

@@ -3,6 +3,21 @@ on: [push, pull_request]
 jobs:
   quality:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 20
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: gateway
+          POSTGRES_PASSWORD: integration_password
+          POSTGRES_DB: gateway
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U gateway -d gateway" --health-interval 2s --health-timeout 2s --health-retries 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -11,9 +26,22 @@ jobs:
       - run: ruff check .
       - run: mypy app
       - run: pytest --cov=app --cov-report=term-missing --cov-fail-under=85
+        env:
+          TEST_REDIS_URL: redis://localhost:6379/0
+          TEST_DATABASE_URL: postgresql://gateway:integration_password@localhost:5432/gateway
       - run: python benchmarks/http_bench.py --requests 100 --clients 1 8 --output /tmp/gateway-ci.csv
+      - name: Benchmark shared Redis and PostgreSQL mode
+        run: python benchmarks/http_bench.py --requests 100 --clients 1 8 --output /tmp/gateway-shared-ci.csv
+        env:
+          GATEWAY_REDIS_URL: redis://localhost:6379/0
+          GATEWAY_DATABASE_URL: postgresql://gateway:integration_password@localhost:5432/gateway
       - uses: actions/upload-artifact@v4
         with:
           name: gateway-http-benchmark
-          path: /tmp/gateway-ci.csv
-      - run: docker build .
+          path: |
+            /tmp/gateway-ci.csv
+            /tmp/gateway-shared-ci.csv
+      - run: docker compose config --quiet
+      - run: docker build -t gateway-ci .
+      - name: Verify wheel contains dashboard
+        run: docker run --rm gateway-ci python -c 'from pathlib import Path; import app; assert (Path(app.__file__).parent / "dashboard.html").is_file()'

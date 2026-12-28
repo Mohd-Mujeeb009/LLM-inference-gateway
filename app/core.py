@@ -26,6 +26,7 @@ class UsageEvent(TypedDict):
     completion_tokens: int
     total_tokens: int
     cached: bool
+    estimated: bool
 
 
 class Provider(Protocol):
@@ -220,6 +221,7 @@ class UsageLedger:
         prompt_tokens: int,
         completion_tokens: int,
         cached: bool,
+        estimated: bool = True,
     ) -> None:
         event: UsageEvent = {
             "at": int(time.time()),
@@ -229,6 +231,7 @@ class UsageLedger:
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
             "cached": cached,
+            "estimated": estimated,
         }
         self.events.append((tenant, event))
 

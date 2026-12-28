@@ -1,5 +1,7 @@
 # Measured HTTP load-test results
 
+## Historical v1 comparison
+
 Measured 26 December 2026 in a local sandbox (not a production server).
 Single Uvicorn worker, loopback HTTP with reused httpx connections, Python
 3.12.16, FastAPI 0.141.1, Uvicorn 0.52.1, httpx 0.28.1. Guest reported 9
@@ -50,3 +52,30 @@ The benchmark script launches and stops a dedicated server; avoid port 18765
 if in use (set `--port`). Raw data:
 [before](../benchmarks/results/before.csv), [after](../benchmarks/results/after.csv).
 CI runs a shorter benchmark and uploads CSV artifacts.
+
+## v2 local mock HTTP benchmark (28 December 2026)
+
+Same loopback methodology, 100 requests per row, single process, in-memory
+stores, 1 and 8 concurrent clients. Raw data: [v2-local.csv](../benchmarks/results/v2-local.csv).
+Python 3.12.16; sandbox reported 9 logical CPUs. This is not a production or live-model benchmark.
+
+| Scenario | Clients | RPS | p50 ms | p99 ms | HTTP 200 | HTTP 429 |
+|---|---:|---:|---:|---:|---:|---:|
+| Cold | 1 | 41.42 | 23.34 | 33.54 | 100 | 0 |
+| Cold | 8 | 261.79 | 27.91 | 41.87 | 100 | 0 |
+| Warm | 1 | 364.77 | 2.59 | 4.92 | 100 | 0 |
+| Warm | 8 | 395.49 | 16.66 | 49.53 | 100 | 0 |
+| Outage | 1 | 71.61 | 12.85 | 34.43 | 100 | 0 |
+| Outage | 8 | 371.02 | 16.74 | 54.67 | 100 | 0 |
+| Quota | 1 | 209.28 | 2.39 | 25.82 | 10 | 90 |
+| Quota | 8 | 332.21 | 18.51 | 49.80 | 10 | 90 |
+
+All 800 measured responses matched the expected outcomes. Warm cache was
+100/100 hits in each run; forced outage served 100/100 fallback responses.
+Warm single-client p50 was roughly 9 times lower than cold p50. These are
+short non-identical runs; no v1-to-v2 speedup claimed. The updated CI
+also benchmarks mock inference with real Redis and PostgreSQL, and uploads
+both CSVs under gateway-http-benchmark. To reproduce shared-store results,
+set GATEWAY_REDIS_URL and GATEWAY_DATABASE_URL to dedicated test services
+before running the benchmark; each case creates an isolated namespace and
+may leave test state. Never benchmark against production stores.
