@@ -1,22 +1,53 @@
 services:
   gateway:
     build: .
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]
     environment:
-      GATEWAY_API_KEYS: gw_demo_key
-    depends_on: [redis, postgres]
+      GATEWAY_API_KEYS: ${GATEWAY_API_KEYS:-gw_demo_key}
+      GATEWAY_MODE: ${GATEWAY_MODE:-mock}
+      GATEWAY_REDIS_URL: redis://redis:6379/0
+      GATEWAY_DATABASE_URL: postgresql://gateway:gateway_dev@postgres:5432/gateway
+      GATEWAY_NAMESPACE: ${GATEWAY_NAMESPACE:-gateway-v2}
+      GATEWAY_REQUESTS_PER_MINUTE: ${GATEWAY_REQUESTS_PER_MINUTE:-100}
+      GATEWAY_PRIMARY_FAILURE_RATE: ${GATEWAY_PRIMARY_FAILURE_RATE:-0}
+      GATEWAY_PRIMARY_LATENCY_MS: ${GATEWAY_PRIMARY_LATENCY_MS:-20}
+      GATEWAY_PROVIDER_TIMEOUT_SECONDS: ${GATEWAY_PROVIDER_TIMEOUT_SECONDS:-10}
+      GATEWAY_REAL_MODEL: ${GATEWAY_REAL_MODEL:-gateway-model}
+      GATEWAY_PRIMARY_URL: ${GATEWAY_PRIMARY_URL:-}
+      GATEWAY_PRIMARY_API_KEY: ${GATEWAY_PRIMARY_API_KEY:-}
+      GATEWAY_PRIMARY_MODEL: ${GATEWAY_PRIMARY_MODEL:-}
+      GATEWAY_FALLBACK_URL: ${GATEWAY_FALLBACK_URL:-}
+      GATEWAY_FALLBACK_API_KEY: ${GATEWAY_FALLBACK_API_KEY:-}
+      GATEWAY_FALLBACK_MODEL: ${GATEWAY_FALLBACK_MODEL:-}
+      GATEWAY_STREAM_USAGE: ${GATEWAY_STREAM_USAGE:-true}
+    depends_on:
+      redis: {condition: service_healthy}
+      postgres: {condition: service_healthy}
   redis:
-    image: redis/redis-stack-server:7.4.0-v2
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
   postgres:
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: gateway
-      POSTGRES_PASSWORD: gateway
+      POSTGRES_PASSWORD: gateway_dev
       POSTGRES_DB: gateway
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway -d gateway"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
   prometheus:
     image: prom/prometheus:v2.55.1
-    ports: ["9090:9090"]
+    ports: ["127.0.0.1:9090:9090"]
     volumes: ["./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
-  grafana:
-    image: grafana/grafana:11.3.1
-    ports: ["3000:3000"]
+volumes:
+  redis-data:
+  postgres-data:
