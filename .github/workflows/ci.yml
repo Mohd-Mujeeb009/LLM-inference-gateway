@@ -20,7 +20,7 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U gateway -d gateway" --health-interval 2s --health-timeout 2s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with: {python-version: '3.12', cache: pip}
       - run: pip install -e '.[dev]'
