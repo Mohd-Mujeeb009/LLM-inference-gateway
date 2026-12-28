@@ -79,3 +79,22 @@ both CSVs under gateway-http-benchmark. To reproduce shared-store results,
 set GATEWAY_REDIS_URL and GATEWAY_DATABASE_URL to dedicated test services
 before running the benchmark; each case creates an isolated namespace and
 may leave test state. Never benchmark against production stores.
+
+### Shared-storage CI run
+
+[CI run 52324035090](https://github.com/Mohd-Mujeeb009/LLM-inference-gateway/actions/runs/52324035090)
+tested Redis and PostgreSQL with the mock provider. All 24 tests passed
+(95.24% statement coverage). 800 HTTP requests in each profile; no
+unexpected HTTP status. Selected eight-client results:
+
+| Scenario | In-memory RPS | Redis + PostgreSQL RPS | Shared p50 ms | Shared p99 ms |
+|---|---:|---:|---:|---:|
+| Cold | 340.29 | 298.64 | 23.83 | 42.98 |
+| Warm | 1187.51 | 729.28 | 8.63 | 25.55 |
+| Outage | 525.31 | 405.48 | 15.32 | 60.13 |
+| Quota | 814.97 | 730.89 | 7.14 | 46.13 |
+
+The shared path is slower in this run due in part to network and durable
+database operations. It trades local-only speed for cross-process correctness
+and persistence. Single-client shared warm p50 1.90 ms versus cold 23.39 ms
+(12.3x lower latency for cache hits in this particular mock benchmark).

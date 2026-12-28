@@ -2,6 +2,7 @@ name: ci
 on: [push, pull_request]
 jobs:
   quality:
+    name: ci
     runs-on: ubuntu-latest
     services:
       redis:
@@ -41,6 +42,15 @@ jobs:
           path: |
             /tmp/gateway-ci.csv
             /tmp/gateway-shared-ci.csv
+      - name: Browser smoke test
+        run: |
+          pip install "playwright>=1.49,<2"
+          if ! command -v google-chrome && ! command -v chromium; then python -m playwright install --with-deps chromium; fi
+          python scripts/browser_smoke.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-preview
+          path: dashboard-preview.png
       - run: docker compose config --quiet
       - run: docker build -t gateway-ci .
       - name: Verify wheel contains dashboard
