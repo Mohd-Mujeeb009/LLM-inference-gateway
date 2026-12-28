@@ -69,8 +69,10 @@ def main():
             assert page.locator("#trace tr").count() == 3
             page.screenshot(path=Path("dashboard-preview.png"), full_page=True)
             page.set_viewport_size({"width": 390, "height": 844})
+            page.screenshot(path=Path("dashboard-mobile.png"), full_page=True)
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (
-                "mobile overflow"
+                "mobile overflow",
+                page.evaluate("({width:innerWidth, scroll:document.documentElement.scrollWidth})"),
             )
             browser.close()
             print("Browser verified: authentication, MISS/HIT, SSE, usage, trace, and mobile width")

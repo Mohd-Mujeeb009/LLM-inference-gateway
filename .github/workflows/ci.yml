@@ -48,9 +48,12 @@ jobs:
           if ! command -v google-chrome && ! command -v chromium; then python -m playwright install --with-deps chromium; fi
           python scripts/browser_smoke.py
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: dashboard-preview
-          path: dashboard-preview.png
+          path: |
+            dashboard-preview.png
+            dashboard-mobile.png
       - run: docker compose config --quiet
       - run: docker build -t gateway-ci .
       - name: Verify wheel contains dashboard
